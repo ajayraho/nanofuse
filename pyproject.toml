@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nanofuse"
+version = "0.1.0"
+description = "A small, real tensor graph compiler: lazy graph capture, operator fusion, real codegen, tiled/budgeted execution, and a trace-once JIT."
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+
+[tool.setuptools]
+packages = ["nanofuse"]
