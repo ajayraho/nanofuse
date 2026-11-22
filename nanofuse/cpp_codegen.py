@@ -21,8 +21,8 @@ contiguity and element count of every array before calling the kernel.
 
 Compiled libraries are cached on disk, named by a hash of their source, in
 $NANOFUSE_CACHE_DIR, else $XDG_CACHE_HOME/nanofuse, else ~/.cache/nanofuse
-(%LOCALAPPDATA%\\nanofuse on Windows). The cache size is bounded by the number
-of distinct kernels, and later runs skip the g++ step entirely.
+(on every OS). The cache size is bounded by the number of distinct kernels,
+and later runs skip the g++ step entirely.
 """
 import ctypes
 import hashlib
@@ -86,13 +86,13 @@ int get_num_procs() {{
 
 
 def _cache_dir():
+    # Deliberately not %LOCALAPPDATA% on Windows: the Microsoft Store build of
+    # Python silently redirects its own writes under AppData to a private
+    # folder, so g++ (a separate process) could not see the source file.
     d = os.environ.get("NANOFUSE_CACHE_DIR")
     if not d:
-        if platform.system() == "Windows":
-            d = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "nanofuse")
-        else:
-            base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-            d = os.path.join(base, "nanofuse")
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        d = os.path.join(base, "nanofuse")
     os.makedirs(d, exist_ok=True)
     return d
 
