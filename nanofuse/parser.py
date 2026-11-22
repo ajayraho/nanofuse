@@ -4,11 +4,12 @@ e.g. "((a + b) * c).relu()" or "(x.matmul(w) + b).relu() + x".
 Deliberately small: it reuses LazyTensor's existing operator overloads
 (__add__, __mul__, .relu(), .matmul()) instead of reimplementing evaluation.
 A restricted AST walker (no eval()) only allows the exact grammar those
-overloads support -- Name, +, *, and calls to .relu()/.matmul(other) -- so
-arbitrary code execution isn't reachable even though this takes free-text
-input.
+overloads support -- names, numeric constants, +, -, *, unary minus, and
+calls to .relu()/.matmul(other) -- so arbitrary code execution isn't
+reachable even though this takes free-text input.
 """
 import ast
+import numbers
 import numpy as np
 from .core import LazyTensor
 
@@ -32,11 +33,27 @@ def _build(node, env):
     if isinstance(node, ast.BinOp):
         left = _build(node.left, env)
         right = _build(node.right, env)
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Mult):
-            return left * right
-        raise ExpressionError(f"only + and * are supported (got '{type(node.op).__name__}')")
+        if isinstance(left, numbers.Number) and isinstance(right, numbers.Number):
+            raise ExpressionError("an operation between two constants doesn't involve any tensor")
+        try:
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+        except ValueError as e:      # shape mismatch from LazyTensor
+            raise ExpressionError(str(e))
+        raise ExpressionError(f"only +, - and * are supported (got '{type(node.op).__name__}')")
+
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        operand = _build(node.operand, env)
+        return -operand
+
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+            raise ExpressionError(f"only numeric constants are supported (got {node.value!r})")
+        return float(node.value)
 
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Attribute):
@@ -50,7 +67,12 @@ def _build(node, env):
         args = [_build(a, env) for a in node.args]
         if len(args) != _METHOD_ARITY[method]:
             raise ExpressionError(f".{method}() expects {_METHOD_ARITY[method]} argument(s), got {len(args)}")
-        return getattr(base, method)(*args)
+        if not isinstance(base, LazyTensor) or not all(isinstance(a, LazyTensor) for a in args):
+            raise ExpressionError(f".{method}() must be called on and with tensors, not constants")
+        try:
+            return getattr(base, method)(*args)
+        except ValueError as e:      # shape mismatch from LazyTensor
+            raise ExpressionError(str(e))
 
     if isinstance(node, ast.Attribute):
         raise ExpressionError(f"'.{node.attr}' must be called, e.g. '.{node.attr}()'")

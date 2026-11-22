@@ -6,7 +6,7 @@ Colors are dark-fill / bright-border, matching the app's dark theme (instead
 of Graphviz's default white canvas + solid light node fills)."""
 from .core import Op
 from .core import topo_sort
-from .fusion import count_consumers, build_fused_expr
+from .fusion import partition
 
 _COLORS = {
     Op.LEAF: {"fill": "#132a1c", "border": "#4ade80"},    # dark green -- input data
@@ -40,19 +40,32 @@ def graph_dot_before(root):
 
 
 def graph_dot_after(root):
-    counts = count_consumers(root)
-    expr, boundaries = build_fused_expr(root, counts, root.id)
-    ordered = sorted(boundaries, key=lambda t: t.id)
-
+    """One node per execution group: each elementwise group is a FUSED KERNEL,
+    each MATMUL stays its own node. Returns (dot_source, n_fused_kernels)."""
+    groups = partition(root)
+    group_ids = {g.root.id for g in groups}
     lines = [_GRAPH_HEADER]
-    lines.append(
-        f'  fused [label="FUSED KERNEL\\n({len(ordered)} inputs -> 1 pass)", '
-        f'fillcolor="#241208", color="#fb923c", fontcolor="#fed7aa", shape=box3d, fontsize=12];'
-    )
-    for t in ordered:
-        c = _COLORS.get(t.op, _DEFAULT_COLOR)
-        label = f"{t.op.name}\\n{t.shape}"
-        lines.append(f'  n{t.id} [label="{label}", fillcolor="{c["fill"]}", color="{c["border"]}"];')
-        lines.append(f"  n{t.id} -> fused;")
+    n_kernels = 0
+    drawn_inputs = set()
+    for g in groups:
+        if g.expr is not None:
+            n_kernels += 1
+            lines.append(
+                f'  n{g.root.id} [label="FUSED KERNEL {n_kernels}\\n{len(g.leaves)} inputs -> 1 pass\\n{g.root.shape}", '
+                f'fillcolor="#241208", color="#fb923c", fontcolor="#fed7aa", shape=box3d, fontsize=12];'
+            )
+        else:
+            c = _COLORS.get(g.root.op, _DEFAULT_COLOR)
+            lines.append(f'  n{g.root.id} [label="{g.root.op.name}\\n{g.root.shape}", '
+                         f'fillcolor="{c["fill"]}", color="{c["border"]}"];')
+        for t in g.leaves:
+            if t.id not in group_ids and t.id not in drawn_inputs:
+                drawn_inputs.add(t.id)
+                c = _COLORS.get(t.op, _DEFAULT_COLOR)
+                lines.append(f'  n{t.id} [label="{t.op.name}\\n{t.shape}", '
+                             f'fillcolor="{c["fill"]}", color="{c["border"]}"];')
+            lines.append(f"  n{t.id} -> n{g.root.id};")
+    if not groups:   # the graph is a single leaf
+        lines.append(f'  n{root.id} [label="LEAF\\n{root.shape}"];')
     lines.append("}")
-    return "\n".join(lines), len(ordered)
+    return "\n".join(lines), n_kernels
