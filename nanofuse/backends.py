@@ -1,9 +1,10 @@
 """Swappable backends -- the same graph and fusion logic can run against a
 vectorized NumPy backend or a deliberately non-vectorized Python-loop backend
 (standing in for hardware with no vector unit), plus a budget-enforcing
-wrapper used to prove tiling is necessary, not just faster."""
+wrapper used by the memory-budget demonstration."""
 import numpy as np
-from .core import Op, topo_sort
+from .core import Op, execute_naive
+from .fusion import execute_groups
 
 
 class Backend:
@@ -48,10 +49,12 @@ class LoopBackend(Backend):
 
 
 class BudgetedBackend(Backend):
-    """Wraps another backend but enforces a hard ceiling on how many elements
-    any single array touched by an op may have -- simulating a fixed on-chip
-    memory budget. Raises MemoryError instead of silently materializing
-    something that wouldn't fit on real hardware."""
+    """Wraps another backend and enforces a ceiling on the number of elements
+    of every array an op reads or produces -- a simulated small fast-memory
+    tier. Raises MemoryError instead of running an op that would not fit.
+
+    This is a model, not a measurement: it shows which execution strategies
+    respect a per-op size limit, not anything about real hardware."""
     def __init__(self, inner, max_elements):
         self.inner = inner
         self.max_elements = max_elements
@@ -61,8 +64,7 @@ class BudgetedBackend(Backend):
             if arr.size > self.max_elements:
                 raise MemoryError(
                     f"array of {arr.size:,} elements exceeds budget of "
-                    f"{self.max_elements:,} elements -- would not fit in the "
-                    f"simulated on-chip memory tier"
+                    f"{self.max_elements:,} elements"
                 )
 
     def add(self, a, b):
@@ -90,18 +92,13 @@ def _execute_node_backend(node, backend):
 
 
 def realize_backend(root, backend):
+    """Naive (one op at a time) execution through `backend`."""
     if root._data is not None:
         return root._data
-    for node in topo_sort(root):
-        if node._data is None:
-            node._data = _execute_node_backend(node, backend)
-    return root._data
+    return execute_naive(root, lambda node: _execute_node_backend(node, backend))
 
 
 def _eval_expr_backend(expr, backend):
-    """Same as fusion.eval_expr, but dispatches through a Backend instead of
-    raw numpy -- so budget checks (or any other backend policy) actually run."""
-    from .fusion import eval_expr  # local import to avoid a circular import at module load
     tag = expr[0]
     if tag == 'leaf':
         return expr[1]._data
@@ -115,14 +112,8 @@ def _eval_expr_backend(expr, backend):
 
 
 def realize_fused_backend(root, backend):
-    """Fused (untiled) execution, but routed through `backend` -- so a
-    BudgetedBackend correctly raises MemoryError here too, since this still
-    builds one full-size array per elementwise op internally."""
-    from .fusion import count_consumers, build_fused_expr
-    counts = count_consumers(root)
-    expr, boundary_tensors = build_fused_expr(root, counts, root.id)
-    for t in boundary_tensors:
-        realize_backend(t, backend)
-    result = _eval_expr_backend(expr, backend)
-    root._data = result
-    return result
+    """Fused (untiled) execution routed through `backend`. Each op inside a
+    group still works on whole arrays, so a BudgetedBackend rejects it when
+    the arrays are bigger than the budget."""
+    return execute_groups(root, lambda g: _eval_expr_backend(g.expr, backend),
+                          lambda node: _execute_node_backend(node, backend))
