@@ -84,6 +84,10 @@ Most ML projects call an API or fine-tune a model. This one builds a layer under
 
 <img src="images/residual.png" alt="Residual block preset, matmul as a fusion boundary" width="700" />
 
+**Fusion on both sides of a `matmul`.** `((x + b).relu().matmul(w) + c).relu()`: the chain feeding the `matmul` and the chain after it each become their own fused kernel — the whole graph is partitioned, not just the part at the root.
+
+<img src="images/multi_kernel.png" alt="Two fused kernels separated by a matmul" width="700" />
+
 **Generated Python code** for a fused kernel.
 
 <img src="images/generated_code.png" alt="Generated Python source for the fused kernel" width="700" />
@@ -100,7 +104,7 @@ Most ML projects call an API or fine-tune a model. This one builds a layer under
 
 <img src="images/cpp_openmp_code.png" alt="Generated C++ source with OpenMP pragma" width="700" />
 
-**C++/OpenMP benchmark** in the app (this screenshot: 16 M elements on a 16-logical-core machine).
+**C++/OpenMP benchmark** in the app: 16 M elements on a 16-logical-core Windows desktop (MinGW g++). One thread of fused C++ is 3.12x faster than NumPy; 16 threads add another 1.82x (about 5.7x over NumPy in total).
 
 <img src="images/cpp_openmp_result.png" alt="C++/OpenMP benchmark results" width="700" />
 
@@ -120,7 +124,7 @@ Every number below comes from a script in this repository; run it on your own ma
 | C++ fused, 1 thread | 19.5 ms | 2.28x |
 | C++ fused, 2 threads | 11.1 ms | 4.02x |
 
-The 1-thread row is the cleanest evidence of fusion paying off: same core count, but one pass over memory instead of three separate ops that each write a full temporary array. Thread scaling (1.76x on 2 cores here) is limited because elementwise ops are memory-bandwidth-bound; on a 16-logical-core desktop an earlier run of the app measured only 1.24x from 1 to 16 threads.
+A second run gave 1.93x (1 thread) and 3.08x (2 threads); timings on a shared VM vary by roughly ±15%. The 1-thread row is the cleanest evidence of fusion paying off: same core count, but one pass over memory instead of three separate ops that each write a full temporary array. Thread scaling is limited because elementwise ops are memory-bandwidth-bound: 1.6–1.8x on 2 cores here, and only 1.82x from 1 to 16 threads on a 16-logical-core Windows desktop, where the app measured 1-thread C++ at 3.12x over NumPy (screenshot above).
 
 **JIT** — `python bench_jit.py`, per-call median, trace-once vs rebuilding the graph every call (both use the same compiled kernel):
 
@@ -133,7 +137,7 @@ The 1-thread row is the cleanest evidence of fusion paying off: same core count,
 
 The JIT removes a roughly fixed Python cost per call, so the relative win is large for small arrays and fades for large ones.
 
-**Tiling** — `python bench_tiling.py`, 4 M elements: no tile size beat untiled execution on this machine (best: 65,536 elements, 0.77x of untiled speed); tiles of 256 elements were about 9x slower than untiled because of per-tile Python overhead. Here tiling is what lets the computation respect the memory budget, not a speed optimization.
+**Tiling** — `python bench_tiling.py`, 4 M elements: the best tile size (65,536 elements in both runs) was roughly break-even with untiled execution (0.77x and 1.06x of untiled speed in two runs), and tiles of 256 elements were 7–9x slower because of per-tile Python overhead. Here tiling is what lets the computation respect the memory budget, not a speed optimization.
 
 **Codegen vs interpretation:** on shallow graphs the compiled Python kernel and the interpreted fused path are close, because both make the same NumPy calls; the difference is the per-call tree walk. The notebook's `LoopBackend` experiment showed the same thing from the other side: fusing without generating code can even be slower than naive execution.
 

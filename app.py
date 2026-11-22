@@ -253,7 +253,7 @@ else:
 
 # ---------------------------------------------------------------- benchmark --
 st.subheader("Benchmark: naive vs fused (interpreted) vs compiled (codegen)")
-n_runs = st.slider("Runs to average", 5, 30, 15)
+n_runs = st.slider("Timed runs (median reported)", 5, 30, 15)
 
 # Inputs are generated once (in `root`); each timed run rebuilds the graph on
 # those same arrays and executes it -- no random-number generation is timed.
@@ -429,8 +429,8 @@ st.caption(
     "tensors living in slower memory). All three strategies below run through the same budget-checking "
     "backend. Untiled strategies apply ops to whole arrays and are refused; tiled execution applies "
     "them to tile_size-element slices. Tiling is not a speed optimization here -- `bench_tiling.py` "
-    "shows it is slower than untiled execution on a CPU; it is what lets the computation run at all "
-    "under the budget. This section uses its own elementwise chain, independent of the graph above."
+    "shows it is at best break-even with untiled execution on a CPU; it is what lets the computation "
+    "run at all under the budget. This section uses its own elementwise chain, independent of the graph above."
 )
 
 tensor_n = st.slider("Tensor size (n x n)", 200, 3000, 2000, step=100)
