@@ -4,10 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nanofuse"
-version = "0.1.0"
-description = "A small, real tensor graph compiler: lazy graph capture, operator fusion, real codegen, tiled/budgeted execution, and a trace-once JIT."
+version = "0.2.0"
+description = "A small tensor graph compiler: lazy graph capture, operator fusion, Python and C++/OpenMP codegen, tiled execution, and a trace-once JIT."
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.9"
-dependencies = ["numpy"]
+dependencies = ["numpy>=1.22"]
+
+[project.optional-dependencies]
+app = ["streamlit>=1.30", "pandas>=1.5"]
+dev = ["pytest>=7"]
 
 [tool.setuptools]
 packages = ["nanofuse"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
