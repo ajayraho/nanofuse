@@ -2,7 +2,6 @@
 
 Run with:  streamlit run app.py
 """
-import time
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -10,12 +9,12 @@ import streamlit as st
 from nanofuse.presets import PRESETS
 from nanofuse.viz import graph_dot_before, graph_dot_after
 from nanofuse.fusion import realize_fused
-from nanofuse.codegen import compile_fused, realize_compiled, clear_cache
+from nanofuse.codegen import realize_compiled, kernel_sources
 from nanofuse.tiling import realize_fused_tiled
 from nanofuse.backends import NumpyBackend, BudgetedBackend, realize_backend, realize_fused_backend
-from nanofuse.benchmark import benchmark
+from nanofuse.benchmark import benchmark, rebuild_graph
 from nanofuse.parser import build_from_expression, ExpressionError
-from nanofuse.fusion import count_consumers, build_fused_expr
+from nanofuse.fusion import partition
 
 st.set_page_config(page_title="nanofuse", page_icon="images/favicon.svg", layout="wide")
 
@@ -192,7 +191,7 @@ html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"] { overflo
 </div>
 
 <p class="nf-tagline" style="text-align:center;">
-  fusion &nbsp;&middot;&nbsp; codegen &nbsp;&middot;&nbsp; jit &nbsp;&middot;&nbsp; c++/openmp &nbsp;&middot;&nbsp; proven, not claimed
+  fusion &nbsp;&middot;&nbsp; codegen &nbsp;&middot;&nbsp; jit &nbsp;&middot;&nbsp; c++/openmp &nbsp;&middot;&nbsp; tiling
 </p>
 """, unsafe_allow_html=True)
 
@@ -205,8 +204,8 @@ if source == "Preset":
     builder = PRESETS[preset_name]
 else:
     st.caption(
-        "Supported: variable names, `+`, `*`, `.relu()`, `.matmul(other)`. Every variable becomes "
-        "an n x n random input. Example: `(x.matmul(w) + b).relu() + x`"
+        "Supported: variable names, numbers, `+`, `-`, `*`, `.relu()`, `.matmul(other)`. Every "
+        "variable becomes an n x n random input. Example: `(x.matmul(w) + b).relu() + x`"
     )
     expr_input = st.text_input("Expression", value="((a + b) * c).relu()")
     expr_n = st.slider("Input size (n x n)", 10, 300, 50)
@@ -232,42 +231,46 @@ with col1:
     st.graphviz_chart(graph_dot_before(root))
 with col2:
     st.subheader("After fusion")
-    st.caption("Elementwise ops collapse into one FUSED KERNEL node. Non-elementwise ops (matmul) stay as boundaries.")
-    dot_after, n_boundaries = graph_dot_after(root)
+    st.caption("Each maximal elementwise chain collapses into a FUSED KERNEL node. Non-elementwise "
+               "ops (matmul) and nodes with several consumers are boundaries between kernels.")
+    dot_after, n_kernels = graph_dot_after(root)
     st.graphviz_chart(dot_after)
-    st.caption(f"{n_boundaries} boundary input(s) feed the fused kernel.")
+    st.caption(f"{n_kernels} fused kernel(s) for this graph.")
 
 # ------------------------------------------------------------- generated code
 st.subheader("Generated code")
 st.caption(
-    "This is real code generation, not interpretation: the fused chain is compiled once via "
-    "compile()/exec() into an actual Python function object, then reused."
+    "Each fused kernel is generated as Python source and compiled once via compile()/exec() into a "
+    "function object, then cached and reused. It is still a sequence of NumPy calls, so NumPy still "
+    "allocates one temporary array per op -- codegen removes the per-call tree walk, not memory "
+    "traffic. (The C++ backend below is the one that fuses at the memory level.)"
 )
-fn, ordered, src = compile_fused(root, use_cache=False)
-st.code(src, language="python")
+_py_sources = kernel_sources(root)
+if _py_sources:
+    st.code("\n".join(_py_sources), language="python")
+else:
+    st.info("This graph has no elementwise ops, so there is nothing to fuse.")
 
 # ---------------------------------------------------------------- benchmark --
 st.subheader("Benchmark: naive vs fused (interpreted) vs compiled (codegen)")
 n_runs = st.slider("Runs to average", 5, 30, 15)
 
-fresh_naive, _, _ = builder()
-fresh_fused, _, _ = builder()
-fresh_compiled, _, _ = builder()
-realize_compiled(fresh_compiled)  # warm the kernel cache before timing
-
-r_naive = benchmark(lambda: builder()[0].realize(), n_runs=n_runs)
-r_fused = benchmark(lambda: realize_fused(builder()[0]), n_runs=n_runs)
-r_compiled = benchmark(lambda: realize_compiled(builder()[0]), n_runs=n_runs)
+# Inputs are generated once (in `root`); each timed run rebuilds the graph on
+# those same arrays and executes it -- no random-number generation is timed.
+r_naive = benchmark(lambda: rebuild_graph(root).realize(), n_runs=n_runs)
+r_fused = benchmark(lambda: realize_fused(rebuild_graph(root)), n_runs=n_runs)
+r_compiled = benchmark(lambda: realize_compiled(rebuild_graph(root)), n_runs=n_runs)
 
 bench_df = pd.DataFrame({
     "path": ["naive", "fused (interpreted)", "compiled (codegen)"],
-    "mean_ms": [r_naive["mean_ms"], r_fused["mean_ms"], r_compiled["mean_ms"]],
+    "median_ms": [r_naive["median_ms"], r_fused["median_ms"], r_compiled["median_ms"]],
 })
 with st.columns([1, 3, 1])[1]:
     st.bar_chart(bench_df.set_index("path"))
 st.caption(
-    "Numbers are honest, not tuned to look good -- on small/shallow graphs the difference can be "
-    "modest, because NumPy's own compute often dominates over Python-level overhead at these sizes."
+    "Median of the runs above, after warm-up, on fixed inputs (graph construction + execution). On "
+    "small/shallow graphs the paths land close together: NumPy's own compute dominates, and all three "
+    "paths make the same NumPy calls."
 )
 
 # decorative: sparkle, at the true left edge of the viewport
@@ -289,36 +292,31 @@ st.markdown("""
 # --------------------------------------------------------- JIT: trace once --
 st.subheader("JIT: trace once, run many times")
 st.caption(
-    "`@nanofuse.jit.compile` traces a function once per input shape, compiles the fused kernel once, "
-    "and every later call reuses it -- skipping graph construction entirely. Compare that against "
-    "rebuilding the graph from scratch on every call (which is what a naive 'lazy graph' library would do)."
+    "`@nanofuse.jit.compile` traces a function once per input-shape signature and caches the compiled "
+    "plan, so later calls skip graph construction and fusion analysis. That saves a roughly fixed "
+    "Python cost per call: a big relative win for small arrays, close to nothing for large ones "
+    "(run `bench_jit.py` for a sweep)."
 )
 
 from nanofuse import jit as nf_jit
 from nanofuse.core import LazyTensor
 
+jit_n = st.slider("Array size for the JIT benchmark (n x n)", 32, 2000, 300)
 if st.button("Run JIT vs rebuild-every-call benchmark"):
-    a_np, b_np, c_np = [np.random.randn(300, 300).astype(np.float32) for _ in range(3)]
+    _rng = np.random.default_rng(0)
+    a_np, b_np, c_np = [_rng.standard_normal((jit_n, jit_n)).astype(np.float32) for _ in range(3)]
 
     @nf_jit.compile
     def chain(a, b, c):
         return ((a + b) * c).relu()
 
-    chain(a_np, b_np, c_np)  # warm up: trace + compile
-    calls = 100
-    t0 = time.perf_counter()
-    for _ in range(calls):
-        chain(a_np, b_np, c_np)
-    jit_ms = (time.perf_counter() - t0) / calls * 1000
-
     def rebuild_every_call():
         a = LazyTensor.from_numpy(a_np); b = LazyTensor.from_numpy(b_np); c = LazyTensor.from_numpy(c_np)
         return realize_compiled(((a + b) * c).relu())
 
-    t0 = time.perf_counter()
-    for _ in range(calls):
-        rebuild_every_call()
-    rebuild_ms = (time.perf_counter() - t0) / calls * 1000
+    calls = 100
+    jit_ms = benchmark(lambda: chain(a_np, b_np, c_np), n_runs=calls)["median_ms"]
+    rebuild_ms = benchmark(rebuild_every_call, n_runs=calls)["median_ms"]
 
     jit_df = pd.DataFrame({
         "approach": ["rebuild graph every call", "JIT (traced once)"],
@@ -326,7 +324,8 @@ if st.button("Run JIT vs rebuild-every-call benchmark"):
     })
     with st.columns([1, 3, 1])[1]:
         st.bar_chart(jit_df.set_index("approach"))
-    st.metric("Speedup", f"{rebuild_ms / jit_ms:.2f}x", f"trace_count after {calls} calls: {chain.trace_count}")
+    st.metric("Speedup (median per call)", f"{rebuild_ms / jit_ms:.2f}x",
+              f"saved {rebuild_ms - jit_ms:.3f} ms/call; trace_count: {chain.trace_count}")
 
 # ----------------------------------------------------- C++/OpenMP backend --
 st.markdown("""
@@ -343,19 +342,18 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 st.caption(
-    "Every backend above -- naive, fused, compiled, tiled -- ultimately calls into NumPy, which runs "
-    "elementwise ops on a single CPU core. This backend generates real C++ for the fused expression, "
-    "compiles it with g++, and runs it with OpenMP across multiple cores. Requires g++ on PATH; the "
-    "section below is skipped gracefully if it isn't found."
+    "The paths above run elementwise ops through NumPy: one temporary array per op, on one CPU core "
+    "(matmul goes to BLAS, which may use several). This backend generates C++ for each fused kernel, "
+    "compiles it with g++, and runs it as a single pass over memory, parallelized with OpenMP. Requires "
+    "g++ on PATH; the benchmark is skipped gracefully if it isn't found."
 )
 
 try:
     from nanofuse.cpp_codegen import generate_cpp_source, realize_cpp, max_threads as cpp_max_threads
 
-    counts = count_consumers(root)
-    expr, boundary_tensors = build_fused_expr(root, counts, root.id)
-    cpp_src, _ = generate_cpp_source(expr, boundary_tensors)
-    st.code(cpp_src, language="cpp")
+    _cpp_sources = [generate_cpp_source(g.key) for g in partition(root) if g.expr is not None]
+    if _cpp_sources:
+        st.code("\n".join(_cpp_sources), language="cpp")
 
     st.caption(
         "The benchmark below always uses a fresh `((a+b)*c).relu()` chain at the size you pick, "
@@ -368,7 +366,8 @@ try:
     if st.button("Run NumPy vs C++ (1 thread) vs C++ (all cores) benchmark"):
         with st.spinner("Compiling C++ kernel (first run only) and benchmarking..."):
             n_cores = cpp_max_threads()
-            cpp_a_np, cpp_b_np, cpp_c_np = [np.random.randn(cpp_n, cpp_n).astype(np.float32) for _ in range(3)]
+            _rng = np.random.default_rng(0)
+            cpp_a_np, cpp_b_np, cpp_c_np = [_rng.standard_normal((cpp_n, cpp_n)).astype(np.float32) for _ in range(3)]
 
             def make_cpp_graph():
                 a = LazyTensor.from_numpy(cpp_a_np)
@@ -376,24 +375,23 @@ try:
                 c = LazyTensor.from_numpy(cpp_c_np)
                 return ((a + b) * c).relu()
 
-            realize_cpp(make_cpp_graph(), num_threads=1)  # warm-up: pay compile cost once, untimed
-
-            r_numpy = benchmark(lambda: np.maximum((cpp_a_np + cpp_b_np) * cpp_c_np, 0), n_runs=10)
-            r_cpp_1 = benchmark(lambda: realize_cpp(make_cpp_graph(), num_threads=1), n_runs=10)
-            r_cpp_all = benchmark(lambda: realize_cpp(make_cpp_graph(), num_threads=n_cores), n_runs=10)
+            # benchmark() makes untimed warm-up calls first, which also pay the one-off compile.
+            r_numpy = benchmark(lambda: np.maximum((cpp_a_np + cpp_b_np) * cpp_c_np, 0), n_runs=10)["median_ms"]
+            r_cpp_1 = benchmark(lambda: realize_cpp(make_cpp_graph(), num_threads=1), n_runs=10)["median_ms"]
+            r_cpp_all = benchmark(lambda: realize_cpp(make_cpp_graph(), num_threads=n_cores), n_runs=10)["median_ms"]
 
         cpp_df = pd.DataFrame({
-            "path": ["naive (NumPy)", "C++ (1 thread)", f"C++ ({n_cores} threads)"],
-            "mean_ms": [r_numpy["mean_ms"], r_cpp_1["mean_ms"], r_cpp_all["mean_ms"]],
+            "path": ["NumPy", "C++ (1 thread)", f"C++ ({n_cores} threads)"],
+            "median_ms": [r_numpy, r_cpp_1, r_cpp_all],
         })
         with st.columns([1, 3, 1])[1]:
             st.bar_chart(cpp_df.set_index("path"))
 
         metric_cols = st.columns(2)
         with metric_cols[0]:
-            st.metric(f"C++ ({n_cores} threads) vs NumPy", f"{r_numpy['mean_ms'] / r_cpp_all['mean_ms']:.2f}x")
+            st.metric("C++ (1 thread) vs NumPy -- fusion alone", f"{r_numpy / r_cpp_1:.2f}x")
         with metric_cols[1]:
-            st.metric(f"OpenMP scaling (1 -> {n_cores} threads)", f"{r_cpp_1['mean_ms'] / r_cpp_all['mean_ms']:.2f}x")
+            st.metric(f"OpenMP scaling (1 -> {n_cores} threads)", f"{r_cpp_1 / r_cpp_all:.2f}x")
 
         st.caption(
             f"{cpp_n * cpp_n:,} elements, {n_cores} logical cores detected. If single-threaded C++ already "
@@ -424,13 +422,15 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ------------------------------------------------------- memory budget proof
-st.subheader("Prove it: tiling under a fixed memory budget")
+st.subheader("Tiling under a simulated memory budget")
 st.caption(
-    "Simulates a fixed on-chip compute budget (like SRAM on an accelerator). Naive and fused-untiled "
-    "execution pull the FULL array into a single op -- if that's bigger than the budget, they can't run "
-    "at all. Tiled execution only ever touches tile_size elements at once, so it stays within budget "
-    "regardless of total tensor size. This section always uses a fresh elementwise chain, independent "
-    "of the preset picked above, so the tensor size slider below controls it directly."
+    "A model, not a hardware measurement: BudgetedBackend refuses any op whose input or output array "
+    "has more elements than the budget (think: a small fast memory that ops must run in, with the full "
+    "tensors living in slower memory). All three strategies below run through the same budget-checking "
+    "backend. Untiled strategies apply ops to whole arrays and are refused; tiled execution applies "
+    "them to tile_size-element slices. Tiling is not a speed optimization here -- `bench_tiling.py` "
+    "shows it is slower than untiled execution on a CPU; it is what lets the computation run at all "
+    "under the budget. This section uses its own elementwise chain, independent of the graph above."
 )
 
 tensor_n = st.slider("Tensor size (n x n)", 200, 3000, 2000, step=100)
@@ -467,17 +467,23 @@ with status_cols[1]:
 
 with status_cols[2]:
     tile_size = min(budget, total_elements)
-    result = realize_fused_tiled(((a + b) * c).relu(), tile_size=tile_size)
-    expected = ((a + b) * c).relu().realize()
-    assert np.allclose(result, expected)
-    st.success(f"tiled (tile_size={tile_size:,}): SUCCEEDED\n\ncorrect output, never exceeded budget")
+    try:
+        result = realize_fused_tiled(((a + b) * c).relu(), tile_size=tile_size, backend=bb)
+        expected = ((a + b) * c).relu().realize()
+        if np.allclose(result, expected):
+            st.success(f"tiled (tile_size={tile_size:,}): SUCCEEDED\n\n"
+                       "every op passed the budget check; output matches the reference")
+        else:
+            st.error("tiled: output does NOT match the reference")
+    except MemoryError as e:
+        st.error(f"tiled: FAILED\n\n{e}")
 
 st.divider()
 st.caption(
-    "nanofuse -- built to understand graph compilation mechanically: lazy capture, a fusion pass with "
-    "correct fan-out handling, real codegen, tiled/budgeted execution, and a trace-once JIT. "
-    "Not a production compiler -- no autotuning, no real hardware memory hierarchy, only 4 ops. "
-    "See README.md for the honest limitations."
+    "nanofuse -- built to understand graph compilation mechanically: lazy capture, graph partitioning "
+    "and fusion with correct fan-out handling, Python and C++ codegen, tiled/budgeted execution, and a "
+    "trace-once JIT. Not a production compiler: no autotuning, no real memory-hierarchy model, no "
+    "broadcasting, and only four primitive ops (add, mul, relu, matmul). See README.md for limitations."
 )
 
 # decorative: tensor cube, the very last thing on the page -- bottom-right corner, at the true right edge
