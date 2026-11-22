@@ -1,89 +1,83 @@
-"""Real code generation: turn a fused expression tree into an actual Python
-function, compiled once via compile()/exec() and cached -- instead of
-interpreting the tree node-by-node on every call.
+"""Python code generation: turn each fused group into a real Python function,
+compiled once via compile()/exec() and cached -- instead of interpreting the
+expression tree on every call.
 
-This is the difference between an *optimizer* (rewrites the plan) and a
-*compiler* (produces a new, standalone executable artifact from the plan).
-The earlier `realize_fused` interprets the tree every call; this module
-generates source once, compiles it once, and reuses the compiled function.
+Honest scope: the generated function is still a sequence of NumPy calls,
+e.g. `np.maximum((v0 + v1) * v2, 0)`, so NumPy still allocates one temporary
+array per op. What codegen removes is the per-call tree walk, not memory
+traffic; the C++ backend (cpp_codegen.py) is the one that fuses at the
+memory level.
+
+Cache correctness: the source is generated from the group's canonical key
+alone (see fusion.canonicalize), never from the tensors themselves. The key
+encodes both the computation and which argument feeds which leaf, so equal
+keys always mean interchangeable kernels.
 """
 import numpy as np
-from .fusion import count_consumers, build_fused_expr
+from .fusion import partition, execute_groups, is_elementwise
 
 _KERNEL_CACHE = {}
 
 
-def _emit(expr, var_names):
-    tag = expr[0]
+def _emit(key):
+    tag = key[0]
     if tag == 'leaf':
-        return var_names[expr[1].id]
+        return f"v{key[1]}"
     if tag == 'add':
-        return f"({_emit(expr[1], var_names)} + {_emit(expr[2], var_names)})"
+        return f"({_emit(key[1])} + {_emit(key[2])})"
     if tag == 'mul':
-        return f"({_emit(expr[1], var_names)} * {_emit(expr[2], var_names)})"
+        return f"({_emit(key[1])} * {_emit(key[2])})"
     if tag == 'relu':
-        return f"np.maximum({_emit(expr[1], var_names)}, 0)"
+        return f"np.maximum({_emit(key[1])}, 0)"
     raise ValueError(f"unknown expr tag {tag}")
 
 
-def _expr_shape_key(expr):
-    """A structural fingerprint of the expr tree (ignores which specific
-    tensor objects are at the leaves, only the shape of the computation) --
-    used to decide whether a previously compiled kernel can be reused."""
-    tag = expr[0]
-    if tag == 'leaf':
-        return ('leaf',)
-    if tag in ('add', 'mul'):
-        return (tag, _expr_shape_key(expr[1]), _expr_shape_key(expr[2]))
-    if tag == 'relu':
-        return (tag, _expr_shape_key(expr[1]))
-    raise ValueError(f"unknown expr tag {tag}")
+def _n_args(key):
+    if key[0] == 'leaf':
+        return key[1] + 1
+    return max(_n_args(k) for k in key[1:])
 
 
-def codegen(expr, boundary_tensors):
-    """Generate Python source for `expr`. Returns (source, ordered_boundary_tensors)."""
-    ordered = sorted(boundary_tensors, key=lambda t: t.id)
-    var_names = {t.id: f"v{i}" for i, t in enumerate(ordered)}
-    body = _emit(expr, var_names)
-    params = ", ".join(var_names[t.id] for t in ordered)
-    src = f"def _fused_kernel({params}):\n    return {body}\n"
-    return src, ordered
+def generate_python_source(key):
+    params = ", ".join(f"v{i}" for i in range(_n_args(key)))
+    return f"def _fused_kernel({params}):\n    return {_emit(key)}\n"
+
+
+def get_python_kernel(key, use_cache=True):
+    """Return (fn, src) for a canonical key, compiling it on a cache miss."""
+    if use_cache and key in _KERNEL_CACHE:
+        return _KERNEL_CACHE[key]
+    src = generate_python_source(key)
+    namespace = {"np": np}
+    exec(compile(src, "<nanofuse_fused_kernel>", "exec"), namespace)
+    entry = (namespace["_fused_kernel"], src)
+    if use_cache:
+        _KERNEL_CACHE[key] = entry
+    return entry
 
 
 def compile_fused(root, use_cache=True):
-    """Build the fused expression for `root`, generate source for it, and
-    compile that source into a real callable via compile()/exec(). Identical
-    expression shapes reuse the cached compiled function instead of
-    recompiling. Returns (fn, ordered_boundary_tensors, source)."""
-    counts = count_consumers(root)
-    expr, boundary_tensors = build_fused_expr(root, counts, root.id)
-    ordered = sorted(boundary_tensors, key=lambda t: t.id)
+    """Compile the fused group whose root is `root` (the final kernel of the
+    graph). Returns (fn, ordered_input_tensors, source)."""
+    if not is_elementwise(root.op):
+        raise ValueError(f"the graph's root op is {root.op.name}, which is not fusible")
+    group = partition(root)[-1]
+    fn, src = get_python_kernel(group.key, use_cache)
+    return fn, group.leaves, src
 
-    key = _expr_shape_key(expr)
-    if use_cache and key in _KERNEL_CACHE:
-        fn, src = _KERNEL_CACHE[key]
-        return fn, ordered, src
 
-    src, ordered = codegen(expr, boundary_tensors)
-    namespace = {"np": np}
-    exec(compile(src, "<nanofuse_fused_kernel>", "exec"), namespace)
-    fn = namespace["_fused_kernel"]
-
-    if use_cache:
-        _KERNEL_CACHE[key] = (fn, src)
-    return fn, ordered, src
+def kernel_sources(root):
+    """Source of every fused kernel the graph needs, in execution order."""
+    return [generate_python_source(g.key) for g in partition(root) if g.expr is not None]
 
 
 def realize_compiled(root, use_cache=True):
-    """Compile (or reuse a cached compiled kernel for) the fused expression
-    rooted at `root`, then run it once on the real data."""
-    fn, ordered, src = compile_fused(root, use_cache=use_cache)
-    for t in ordered:
-        t.realize()
-    args = [t._data for t in ordered]
-    result = fn(*args)
-    root._data = result
-    return result
+    """Run every group of the graph: fused groups through their compiled
+    kernel, MATMUL through NumPy."""
+    def run(g):
+        fn, _ = get_python_kernel(g.key, use_cache)
+        return fn(*[t._data for t in g.leaves])
+    return execute_groups(root, run)
 
 
 def cache_size():

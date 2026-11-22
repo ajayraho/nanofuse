@@ -1,88 +1,88 @@
-"""The actual product API: `@nanofuse.jit.compile` traces a function written
-with nanofuse ops ONCE per input shape, fuses + codegens the fusible part,
-and caches everything. Repeat calls skip graph construction and fusion
-analysis entirely -- only the compiled kernel (plus any unfused ops, like a
-matmul) runs. This is the real "trace once, run fast forever" story; the
-`compile_fused`/`realize_compiled` functions in codegen.py still redo the
-fusion analysis on every call, which is fine for one-off use but isn't what
-you'd want in a hot loop.
+"""`@nanofuse.jit.compile`: trace a function written with nanofuse ops once per
+input-shape signature, partition + compile it, and cache the plan.
+
+Per call, after the first for a given set of shapes: no graph construction,
+no topological sort, no fusion analysis -- only the compiled kernels of the
+cached plan run, in order (plus non-fusible ops such as matmul). What that
+saves is a fixed Python overhead per call (tens to hundreds of microseconds),
+so the relative win is large for small arrays and negligible for large ones;
+see bench_jit.py.
 """
-import builtins
 import numpy as np
-from .core import LazyTensor, topo_sort
-from .fusion import count_consumers, build_fused_expr
-from .codegen import codegen as _codegen_source
+from .core import LazyTensor, Op, _execute_node
+from .fusion import partition
+from .codegen import get_python_kernel
+
+
+class _Trace:
+    def __init__(self, fn, shapes):
+        self.placeholders = [LazyTensor.from_numpy(np.zeros(s, dtype=np.float32)) for s in shapes]
+        root = fn(*self.placeholders)
+        if not isinstance(root, LazyTensor):
+            raise TypeError(f"jit-compiled function must return a LazyTensor, got {type(root).__name__}")
+        self.root = root
+        # Leaves created inside `fn` (constants such as np.ones(...)) keep the
+        # data they were built with; only group outputs are recomputed per call.
+        self.steps = []
+        for g in partition(root):
+            fn_kernel = get_python_kernel(g.key)[0] if g.expr is not None else None
+            self.steps.append((g, fn_kernel))
+        self.src = [get_python_kernel(g.key)[1] for g, k in self.steps if k is not None]
+
+    def run(self, arrays):
+        for p, a in zip(self.placeholders, arrays):
+            p._data = a
+        for g, kernel in self.steps:
+            if kernel is not None:
+                g.root._data = kernel(*[t._data for t in g.leaves])
+            else:
+                g.root._data = _execute_node(g.root)
+        result = self.root._data
+        # Release this call's intermediates and inputs so they aren't pinned
+        # until the next call. Placeholders keep their (zero) shape metadata.
+        for g, _ in self.steps:
+            g.root._data = None
+        for p in self.placeholders:
+            p._data = None
+        return result
 
 
 class CompiledFunction:
     def __init__(self, fn):
         self.fn = fn
-        self._traced = False
-        self._placeholders = None
-        self._root = None
-        self._kernel_fn = None
-        self._ordered = None
-        self._placeholder_index = None
-        self._input_shapes = None
-        self.src = None
+        self._traces = {}       # input shapes -> _Trace
         self.trace_count = 0
         self.call_count = 0
 
-    def _trace(self, arrays):
-        shapes = tuple(a.shape for a in arrays)
-        self._placeholders = [LazyTensor.from_numpy(np.zeros(s, dtype=np.float32)) for s in shapes]
-        self._root = self.fn(*self._placeholders)
-
-        counts = count_consumers(self._root)
-        expr, boundary_tensors = build_fused_expr(self._root, counts, self._root.id)
-        ordered = sorted(boundary_tensors, key=lambda t: t.id)
-
-        src, ordered = _codegen_source(expr, boundary_tensors)
-        namespace = {"np": np}
-        builtins.exec(builtins.compile(src, "<nanofuse_jit_kernel>", "exec"), namespace)
-
-        self._kernel_fn = namespace["_fused_kernel"]
-        self._ordered = ordered
-        self.src = src
-
-        placeholder_ids = {id(p): i for i, p in enumerate(self._placeholders)}
-        self._placeholder_index = [placeholder_ids.get(id(t)) for t in ordered]
-        self._input_shapes = shapes
-        self._traced = True
-        self.trace_count += 1
+    @property
+    def src(self):
+        """Generated kernel source(s) of the most recent trace (joined)."""
+        if not self._traces:
+            return None
+        return "\n".join(list(self._traces.values())[-1].src)
 
     def __call__(self, *arrays):
+        arrays = [np.ascontiguousarray(a, dtype=np.float32) for a in arrays]
         shapes = tuple(a.shape for a in arrays)
-        if not self._traced or shapes != self._input_shapes:
-            self._trace(arrays)
-
-        for p, a in zip(self._placeholders, arrays):
-            p._data = a
-
-        placeholder_id_set = {id(p) for p in self._placeholders}
-        for node in topo_sort(self._root):
-            if id(node) not in placeholder_id_set:
-                node._data = None
-
-        for t, idx in zip(self._ordered, self._placeholder_index):
-            if idx is None:
-                t.realize()   # e.g. a matmul feeding the fused chain -- not itself fused
-
-        args = [arrays[idx] if idx is not None else t._data
-                for t, idx in zip(self._ordered, self._placeholder_index)]
+        trace = self._traces.get(shapes)
+        if trace is None:
+            trace = self._traces[shapes] = _Trace(self.fn, shapes)
+            self.trace_count += 1
         self.call_count += 1
-        return self._kernel_fn(*args)
+        if trace.root.op == Op.LEAF:          # fn returned an input or a constant
+            idx = next((i for i, p in enumerate(trace.placeholders) if p is trace.root), None)
+            return arrays[idx] if idx is not None else trace.root._data
+        return trace.run(arrays)
 
 
 def compile(fn):
-    """Decorator. `fn` should be written using nanofuse LazyTensor ops and
-    take/return LazyTensors, e.g.:
+    """Decorator. `fn` is written with nanofuse LazyTensor ops, e.g.:
 
         @nanofuse.jit.compile
         def forward(x, w, b):
             return (x.matmul(w) + b).relu()
 
-    Call the result with real NumPy arrays -- the first call per input shape
-    traces and compiles; every subsequent call with the same shapes reuses
-    the compiled kernel with zero graph-construction overhead."""
+    Call the result with NumPy arrays (converted to contiguous float32). The
+    first call per input-shape signature traces and compiles; later calls with
+    the same shapes reuse the cached plan. Returns a NumPy array."""
     return CompiledFunction(fn)
